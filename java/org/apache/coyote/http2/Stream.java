@@ -206,7 +206,29 @@ public class Stream extends AbstractStream implements HeaderEmitter {
             }
             try {
                 if (block) {
-                    wait();
+                    long writeTimeout = handler.getStreamWriteTimeout();
+                    if (writeTimeout < 0) {
+                        wait();
+                    } else {
+                        wait(writeTimeout);
+                    }
+                    windowSize = getWindowSize();
+                    if (windowSize < 1 && canWrite()) {
+                        // Still no window and the stream has not been closed
+                        // (that case is handled at the start of the loop) so
+                        // the wait timed out.
+                        String msg = sm.getString("stream.writeTimeout");
+                        StreamException se = new StreamException(
+                                msg, Http2Error.ENHANCE_YOUR_CALM, getIdentifier().intValue());
+                        // Prevent the application making further writes
+                        outputBuffer.closed = true;
+                        // Prevent Tomcat's error handling trying to write
+                        coyoteResponse.setError();
+                        coyoteResponse.setErrorReported();
+                        // Trigger a reset once control returns to Tomcat
+                        outputBuffer.reset = se;
+                        throw new CloseNowException(msg, se);
+                    }
                 } else {
                     return 0;
                 }
@@ -216,7 +238,6 @@ public class Stream extends AbstractStream implements HeaderEmitter {
                 // Stream.
                 throw new IOException(e);
             }
-            windowSize = getWindowSize();
         }
         int allocation;
         if (windowSize < reservation) {
@@ -637,13 +658,12 @@ public class Stream extends AbstractStream implements HeaderEmitter {
             }
         } else if (http2Exception != null) {
             handler.closeConnection(http2Exception);
-        } else {
-            // Clean-up only (no reset is sent). Used for a stream that will
-            // never be processed.
-            // Reads wait internally so need to call a method to break the wait()
-            if (inputBuffer != null) {
-                inputBuffer.receiveReset();
-            }
+        }
+        // With no exception this is clean-up only (no reset is sent). Used for
+        // a stream that will never be processed.
+        // Reads wait internally so need to call a method to break the wait()
+        if (inputBuffer != null) {
+            inputBuffer.receiveReset();
         }
         // If processing of this stream has not started, it never will
         handler.discardQueuedStream(this);
@@ -713,6 +733,11 @@ public class Stream extends AbstractStream implements HeaderEmitter {
     }
 
 
+    StreamException getResetException() {
+        return outputBuffer.reset;
+    }
+
+
     private static void push(final Http2UpgradeHandler handler, final Request request, final Stream stream)
             throws IOException {
         if (org.apache.coyote.Constants.IS_SECURITY_ENABLED) {
@@ -744,6 +769,7 @@ public class Stream extends AbstractStream implements HeaderEmitter {
         private final ByteBuffer buffer = ByteBuffer.allocate(8 * 1024);
         private volatile long written = 0;
         private volatile boolean closed = false;
+        private volatile StreamException reset = null;
         private volatile boolean endOfStreamSent = false;
         private volatile boolean writeInterest = false;
 
@@ -881,8 +907,13 @@ public class Stream extends AbstractStream implements HeaderEmitter {
         }
 
         public void close() throws IOException {
-            closed = true;
-            flushData();
+            if (reset != null) {
+                throw new CloseNowException(reset);
+            }
+            if (!closed) {
+                closed = true;
+                flushData();
+            }
         }
 
         public boolean isClosed() {
@@ -949,10 +980,26 @@ public class Stream extends AbstractStream implements HeaderEmitter {
                         if (log.isDebugEnabled()) {
                             log.debug(sm.getString("stream.inputBuffer.empty"));
                         }
-                        inBuffer.wait();
+
+                        long readTimeout = handler.getStreamReadTimeout();
+                        if (readTimeout < 0) {
+                            inBuffer.wait();
+                        } else {
+                            inBuffer.wait(readTimeout);
+                        }
+
                         if (reset) {
-                            // TODO: i18n
-                            throw new IOException("HTTP/2 Stream reset");
+                            throw new IOException(sm.getString("stream.inputBuffer.reset"));
+                        }
+
+                        if (inBuffer.position() == 0 && isActive() && !isInputFinished()) {
+                            String msg = sm.getString("stream.inputBuffer.readTimeout");
+                            StreamException se = new StreamException(
+                                    msg, Http2Error.ENHANCE_YOUR_CALM, getIdentifier().intValue());
+                            // Trigger a reset once control returns to Tomcat
+                            coyoteResponse.setError();
+                            outputBuffer.reset = se;
+                            throw new CloseNowException(msg, se);
                         }
                     } catch (InterruptedException e) {
                         // Possible shutdown / rst or similar. Use an
@@ -1006,10 +1053,26 @@ public class Stream extends AbstractStream implements HeaderEmitter {
                         if (log.isDebugEnabled()) {
                             log.debug(sm.getString("stream.inputBuffer.empty"));
                         }
-                        inBuffer.wait();
+
+                        long readTimeout = handler.getStreamReadTimeout();
+                        if (readTimeout < 0) {
+                            inBuffer.wait();
+                        } else {
+                            inBuffer.wait(readTimeout);
+                        }
+
                         if (reset) {
-                            // TODO: i18n
-                            throw new IOException("HTTP/2 Stream reset");
+                            throw new IOException(sm.getString("stream.inputBuffer.reset"));
+                        }
+
+                        if (inBuffer.position() == 0 && isActive() && !isInputFinished()) {
+                            String msg = sm.getString("stream.inputBuffer.readTimeout");
+                            StreamException se = new StreamException(
+                                    msg, Http2Error.ENHANCE_YOUR_CALM, getIdentifier().intValue());
+                            // Trigger a reset once control returns to Tomcat
+                            coyoteResponse.setError();
+                            outputBuffer.reset = se;
+                            throw new CloseNowException(msg, se);
                         }
                     } catch (InterruptedException e) {
                         // Possible shutdown / rst or similar. Use an
